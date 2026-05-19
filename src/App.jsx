@@ -1,5 +1,6 @@
-import { useState } from "react";
-import { MapContainer, TileLayer, WMSTileLayer } from "react-leaflet";
+import { useCallback, useEffect, useRef, useState } from "react";
+import L from "leaflet";
+import { MapContainer, TileLayer, useMap } from "react-leaflet";
 import "leaflet/dist/leaflet.css";
 
 const WMS_URL =
@@ -98,6 +99,121 @@ const sentinelLayers = {
   },
 };
 
+function SmoothSentinelLayer({
+  show,
+  layerName,
+  selectedDate,
+  opacity,
+  onLoadingChange,
+  onFrameReady,
+}) {
+  const map = useMap();
+  const currentLayerRef = useRef(null);
+  const loadingLayerRef = useRef(null);
+  const requestIdRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      if (currentLayerRef.current) {
+        map.removeLayer(currentLayerRef.current);
+        currentLayerRef.current = null;
+      }
+
+      if (loadingLayerRef.current) {
+        map.removeLayer(loadingLayerRef.current);
+        loadingLayerRef.current = null;
+      }
+    };
+  }, [map]);
+
+  useEffect(() => {
+    if (!show) {
+      if (currentLayerRef.current) {
+        map.removeLayer(currentLayerRef.current);
+        currentLayerRef.current = null;
+      }
+
+      if (loadingLayerRef.current) {
+        map.removeLayer(loadingLayerRef.current);
+        loadingLayerRef.current = null;
+      }
+
+      onLoadingChange(false);
+      return;
+    }
+
+    requestIdRef.current += 1;
+    const requestId = requestIdRef.current;
+
+    onLoadingChange(true);
+
+    if (loadingLayerRef.current) {
+      map.removeLayer(loadingLayerRef.current);
+      loadingLayerRef.current = null;
+    }
+
+    const nextLayer = L.tileLayer.wms(WMS_URL, {
+      layers: layerName,
+      format: "image/png",
+      transparent: true,
+      opacity: 0,
+      version: "1.3.0",
+      attribution: "Sentinel Hub",
+      tileSize: 512,
+      detectRetina: true,
+      time: selectedDate,
+      updateWhenIdle: true,
+      keepBuffer: 6,
+    });
+
+    loadingLayerRef.current = nextLayer;
+
+    nextLayer.on("load", () => {
+      if (requestId !== requestIdRef.current) return;
+
+      nextLayer.setOpacity(opacity);
+
+      if (currentLayerRef.current) {
+        map.removeLayer(currentLayerRef.current);
+      }
+
+      currentLayerRef.current = nextLayer;
+      loadingLayerRef.current = null;
+
+      onLoadingChange(false);
+      onFrameReady();
+    });
+
+    nextLayer.on("tileerror", () => {
+      if (requestId !== requestIdRef.current) return;
+
+      nextLayer.setOpacity(opacity);
+
+      if (currentLayerRef.current) {
+        map.removeLayer(currentLayerRef.current);
+      }
+
+      currentLayerRef.current = nextLayer;
+      loadingLayerRef.current = null;
+
+      onLoadingChange(false);
+      onFrameReady();
+    });
+
+    nextLayer.addTo(map);
+  }, [
+    map,
+    show,
+    layerName,
+    selectedDate,
+    opacity,
+    onLoadingChange,
+    onFrameReady,
+  ]);
+
+  return null;
+}
+
 export default function App() {
   const [activeBaseMap, setActiveBaseMap] = useState("googleHybrid");
   const [activeLayer, setActiveLayer] = useState("trueColor");
@@ -106,15 +222,40 @@ export default function App() {
   const [rangeDays, setRangeDays] = useState(180);
   const [daysBack, setDaysBack] = useState(7);
 
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [playDelay, setPlayDelay] = useState(1600);
+  const [isSentinelLoading, setIsSentinelLoading] = useState(false);
+  const [frameReadyCount, setFrameReadyCount] = useState(0);
+
   const selectedDate = dateFromOffset(daysBack);
   const currentBase = baseMaps[activeBaseMap];
   const currentLayer = sentinelLayers[activeLayer];
+
+  const handleFrameReady = useCallback(() => {
+    setFrameReadyCount((prev) => prev + 1);
+  }, []);
+
+  useEffect(() => {
+    if (!isPlaying) return;
+    if (isSentinelLoading) return;
+
+    const timer = setTimeout(() => {
+      setDaysBack((prev) => {
+        if (prev <= 0) return rangeDays;
+        return prev - 1;
+      });
+    }, playDelay);
+
+    return () => clearTimeout(timer);
+  }, [frameReadyCount, isPlaying, isSentinelLoading, playDelay, rangeDays]);
 
   function handleDateInput(value) {
     const selected = new Date(value);
     const today = new Date();
     const diffTime = today - selected;
     const diffDays = Math.max(0, Math.round(diffTime / (1000 * 60 * 60 * 24)));
+
+    setIsPlaying(false);
     setDaysBack(Math.min(diffDays, rangeDays));
   }
 
@@ -124,11 +265,31 @@ export default function App() {
   }
 
   function goPrevDay() {
+    setIsPlaying(false);
     setDaysBack(Math.min(rangeDays, daysBack + 1));
   }
 
   function goNextDay() {
+    setIsPlaying(false);
     setDaysBack(Math.max(0, daysBack - 1));
+  }
+
+  function resetToStart() {
+    setIsPlaying(false);
+    setDaysBack(rangeDays);
+  }
+
+  function resetToToday() {
+    setIsPlaying(false);
+    setDaysBack(0);
+  }
+
+  function togglePlay() {
+    if (daysBack <= 0) {
+      setDaysBack(rangeDays);
+    }
+
+    setIsPlaying((prev) => !prev);
   }
 
   return (
@@ -224,7 +385,12 @@ export default function App() {
         />
 
         <div style={{ marginTop: 8, fontSize: 11 }}>
-          Selected date: <b>{selectedDate}</b>
+          Showing date: <b>{selectedDate}</b>
+          {isSentinelLoading && (
+            <span style={{ color: "#2563eb", marginLeft: 6 }}>
+              loading next frame...
+            </span>
+          )}
         </div>
 
         <input
@@ -232,7 +398,10 @@ export default function App() {
           min="0"
           max={rangeDays}
           value={rangeDays - daysBack}
-          onChange={(e) => setDaysBack(rangeDays - Number(e.target.value))}
+          onChange={(e) => {
+            setIsPlaying(false);
+            setDaysBack(rangeDays - Number(e.target.value));
+          }}
           style={{ width: "100%", marginTop: 8 }}
         />
 
@@ -258,6 +427,45 @@ export default function App() {
           </ControlButton>
         </ButtonGrid>
 
+        <SectionTitle title="Playback" />
+
+        <ButtonGrid>
+          <ControlButton active={isPlaying} onClick={togglePlay}>
+            {isPlaying ? "Pause" : "Play"}
+          </ControlButton>
+
+          <ControlButton active={false} onClick={resetToStart}>
+            Start
+          </ControlButton>
+
+          <ControlButton active={false} onClick={resetToToday}>
+            Today
+          </ControlButton>
+
+          <ControlButton active={false} onClick={() => setIsPlaying(false)}>
+            Stop
+          </ControlButton>
+        </ButtonGrid>
+
+        <SectionTitle title="Frame Delay" />
+
+        <select
+          value={playDelay}
+          onChange={(e) => setPlayDelay(Number(e.target.value))}
+          style={{
+            width: "100%",
+            padding: 8,
+            borderRadius: 7,
+            border: "1px solid #ccc",
+            fontSize: 12,
+          }}
+        >
+          <option value={3000}>Slow - 3.0 sec after loaded</option>
+          <option value={2000}>Normal - 2.0 sec after loaded</option>
+          <option value={1200}>Fast - 1.2 sec after loaded</option>
+          <option value={700}>Very Fast - 0.7 sec after loaded</option>
+        </select>
+
         <SectionTitle title="Time Range" />
         <ButtonGrid>
           {[30, 90, 180, 365].map((days) => (
@@ -270,8 +478,6 @@ export default function App() {
             </ControlButton>
           ))}
         </ButtonGrid>
-
-        
 
         <InfoCard title={currentLayer.name}>{currentLayer.description}</InfoCard>
 
@@ -321,8 +527,8 @@ export default function App() {
             color: "#6b7280",
           }}
         >
-          Note: Some selected dates may show clouds, missing strips or incomplete
-          coverage. This is normal for Sentinel-2.
+          Note: The previous Sentinel frame remains visible until the next frame
+          finishes downloading.
         </div>
       </aside>
 
@@ -332,6 +538,7 @@ export default function App() {
           height: "100vh",
           width: "100%",
           minWidth: 0,
+          background: "#ffffff",
         }}
       >
         <MapContainer
@@ -340,7 +547,7 @@ export default function App() {
           minZoom={4}
           maxZoom={20}
           scrollWheelZoom={true}
-          style={{ height: "100%", width: "100%" }}
+          style={{ height: "100%", width: "100%", background: "#ffffff" }}
         >
           <TileLayer
             key={activeBaseMap}
@@ -350,21 +557,14 @@ export default function App() {
             maxZoom={20}
           />
 
-          {showSentinel && (
-            <WMSTileLayer
-              key={`${activeLayer}-${selectedDate}`}
-              url={WMS_URL}
-              layers={currentLayer.layer}
-              format="image/png"
-              transparent={true}
-              opacity={0.75}
-              version="1.3.0"
-              attribution="Sentinel Hub"
-              tileSize={512}
-              detectRetina={true}
-              time={selectedDate}
-            />
-          )}
+          <SmoothSentinelLayer
+            show={showSentinel}
+            layerName={currentLayer.layer}
+            selectedDate={selectedDate}
+            opacity={0.85}
+            onLoadingChange={setIsSentinelLoading}
+            onFrameReady={handleFrameReady}
+          />
         </MapContainer>
       </main>
     </div>
